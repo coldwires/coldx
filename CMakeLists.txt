@@ -77,8 +77,11 @@ function(coldx_game target)
         set_target_properties(${target} PROPERTIES SUFFIX ".html" LINK_DEPENDS ${shell})
         # $Browser: SDL's own JavaScript calls Browser.createContext. Emscripten's default
         # page pulled that library in as a side effect; coldx's page does not.
+        # add/removeRunDependency: the page holds the game's start until it has asked for a
+        # WebGPU device.
         target_link_options(${target} PRIVATE -sALLOW_MEMORY_GROWTH=1 "--shell-file=${shell}"
-                            "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$Browser")
+                            "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$Browser"
+                            "-sEXPORTED_RUNTIME_METHODS=addRunDependency,removeRunDependency")
         if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/content)
             target_link_options(${target} PRIVATE "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/content@/content")
         endif()

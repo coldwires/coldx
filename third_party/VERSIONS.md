@@ -59,3 +59,4 @@ Not vendored and not needed to build. These generated the committed headers in
 |---|---|---|
 | dxc | 1.9.0.5512 (01b62ad4) | Vulkan SDK 1.4.363.0 |
 | spirv-cross | vulkan-sdk-1.4.357.0-39-gf11ba9f0 | Vulkan SDK 1.4.363.0 |
+| tint | Dawn `5514774290e2363542b0df28d3fdde8c8d5ad4ae` (2026-12-15) | built from dawn.googlesource.com/dawn, target `tint_cmd_tint_cmd`; makes the `*_wgsl.h` headers from the SPIR-V |

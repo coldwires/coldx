@@ -7,6 +7,9 @@
 #include "png_file.h"
 #include "render_backend.h"
 #include "texture_access.h"
+#ifdef __EMSCRIPTEN__
+#include "webgpu_backend.h"
+#endif
 
 namespace coldx {
 
@@ -26,7 +29,18 @@ GraphicsDevice::GraphicsDevice() : impl_(std::make_unique<Impl>()) {
         return;
     }
     if (choice != "gpu") SDL_Log("coldx.core: COLDX_RENDERER=%s is not gpu or cpu, using gpu", choice.c_str());
+#ifdef __EMSCRIPTEN__
+    // In a browser the GPU is WebGPU, on the device the page asked for before the game
+    // started. A page with none (no WebGPU, no adapter) draws on the CPU.
+    if (detail::WebGpuDeviceReady()) {
+        impl_->backend = detail::CreateWebGpuBackend();
+    } else {
+        SDL_Log("coldx.core: no WebGPU in this browser, drawing on the CPU");
+        impl_->backend = detail::CreateCpuBackend();
+    }
+#else
     impl_->backend = detail::CreateGpuBackend();
+#endif
 }
 
 GraphicsDevice::~GraphicsDevice() {

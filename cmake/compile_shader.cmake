@@ -41,6 +41,14 @@ run("${DXC}" -T ${profile} -E main -spirv -fspv-target-env=vulkan1.0 -I "${INCLU
 run("${DXC}" -T ${profile} -E main -I "${INCLUDE_DIR}" "${SOURCE}" -Fo "${dxil}")
 run("${SPIRV_CROSS}" "${spirv}" --msl --output "${msl}")
 
+# WGSL for the WebGPU backend, in a header of its own beside this one, when Tint was found
+# (coldx_shaders.cmake passes TINT then).
+if(TINT)
+    get_filename_component(out_dir "${OUTPUT}" DIRECTORY)
+    run("${CMAKE_COMMAND}" "-DTINT=${TINT}" "-DSPIRV=${spirv}" "-DNAME=${name}"
+        "-DOUTPUT=${out_dir}/${name}_wgsl.h" -P "${CMAKE_CURRENT_LIST_DIR}/compile_wgsl.cmake")
+endif()
+
 execute_process(COMMAND "${SPIRV_CROSS}" "${spirv}" --reflect
                 RESULT_VARIABLE result OUTPUT_VARIABLE reflection ERROR_VARIABLE err)
 if(NOT result EQUAL 0)

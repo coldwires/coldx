@@ -14,7 +14,21 @@
 <body>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
 <script>
-  var Module = { canvas: document.getElementById('canvas') };
+  // A WebGPU device is asked for before the game starts, because coldx opens its renderer
+  // synchronously. The game waits for the answer; with none (no WebGPU, no adapter) it starts
+  // anyway and draws on the CPU.
+  var Module = {
+    canvas: document.getElementById('canvas'),
+    preRun: [function () {
+      if (!navigator.gpu) return;
+      Module.addRunDependency('webgpu');
+      navigator.gpu.requestAdapter()
+        .then(function (adapter) { return adapter ? adapter.requestDevice() : null; })
+        .then(function (device) { if (device) Module.preinitializedWebGPUDevice = device; },
+              function (e) { console.warn('coldx: no WebGPU device: ' + e); })
+        .finally(function () { Module.removeRunDependency('webgpu'); });
+    }]
+  };
 </script>
 {{{ SCRIPT }}}
 </body>

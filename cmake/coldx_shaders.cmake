@@ -3,6 +3,12 @@
 
 find_program(COLDX_DXC dxc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 find_program(COLDX_SPIRV_CROSS spirv-cross HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+# Tint (Dawn's SPIR-V to WGSL compiler) makes the WGSL headers the WebGPU backend uses. It is
+# not in the Vulkan SDK: build it from Dawn, and set TINT_DIR to its folder or put it on PATH.
+find_program(COLDX_TINT tint HINTS "$ENV{TINT_DIR}")
+if(COLDX_DXC AND NOT COLDX_TINT)
+    message(WARNING "Tint not found: regenerating shaders will leave their WGSL headers as they are")
+endif()
 
 # Adds a target that compiles each .vert.hlsl / .frag.hlsl in SOURCES into a header in
 # OUTPUT_DIR, named after the shader (sprite.vert.hlsl -> sprite_vert.h). The target is not
@@ -30,6 +36,7 @@ function(coldx_compile_shaders target)
             COMMAND ${CMAKE_COMMAND}
                 "-DDXC=${COLDX_DXC}"
                 "-DSPIRV_CROSS=${COLDX_SPIRV_CROSS}"
+                "-DTINT=$<$<BOOL:${COLDX_TINT}>:${COLDX_TINT}>"
                 "-DSOURCE=${source}"
                 "-DOUTPUT=${output}"
                 "-DINCLUDE_DIR=${include_dir}"
