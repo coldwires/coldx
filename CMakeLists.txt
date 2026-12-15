@@ -58,6 +58,9 @@ endfunction()
 
 # Makes target a windowed game: no console on Windows, which coldx opens itself when
 # asked (see GameSettings::console). The entry point stays main() on every platform.
+# In a browser (Emscripten) the game is a page, <target>.html beside its .js and .wasm,
+# and a content folder beside the game's CMakeLists.txt is packed into the page's files
+# at /content, where the game finds it as it would beside its executable.
 function(coldx_game target)
     if(COLDX_HARDEN)
         coldx_harden(${target})
@@ -66,6 +69,18 @@ function(coldx_game target)
         set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE TRUE)
         if(MSVC)
             target_link_options(${target} PRIVATE /ENTRY:mainCRTStartup)
+        endif()
+    endif()
+    if(EMSCRIPTEN)
+        # coldx's own page (cmake/web_shell.html): the canvas alone on black, at its own size
+        set(shell ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/web_shell.html)
+        set_target_properties(${target} PROPERTIES SUFFIX ".html" LINK_DEPENDS ${shell})
+        # $Browser: SDL's own JavaScript calls Browser.createContext. Emscripten's default
+        # page pulled that library in as a side effect; coldx's page does not.
+        target_link_options(${target} PRIVATE -sALLOW_MEMORY_GROWTH=1 "--shell-file=${shell}"
+                            "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$Browser")
+        if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/content)
+            target_link_options(${target} PRIVATE "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/content@/content")
         endif()
     endif()
 endfunction()

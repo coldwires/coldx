@@ -3,6 +3,9 @@
 #include <algorithm>
 
 #include <SDL3/SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 #include "audio.h"
 #include "debug_options.h"
@@ -32,6 +35,34 @@ struct Game::Impl {
     // Tells SDL which mode fullscreen uses, from the settings.
     void ApplyFullscreenMode();
     bool sdlStarted = false;
+
+    // Run's state between frames, kept outside the loop so one frame can run at a time: in
+    // a browser the page calls back once a frame, and nothing may loop or block.
+    struct RunState {
+        detail::DebugOptions debug;
+        detail::InputScript script;
+        bool shown = false;
+        double step = 1.0 / 60.0;
+        double maxElapsed = 1.0 / 60.0;
+        double total = 0.0;
+        double accumulator = 0.0;
+        long long updates = 0;
+        long long frames = 0;
+        long long slowFrames = 0;
+        Uint64 previous = 0;
+    };
+
+    // Run, in three parts. Start opens everything and loads the game (0, or 1 on failure,
+    // with what it opened closed again), Frame runs one pass of the loop (false once the
+    // game exits), Finish unloads and closes.
+    RunState run;
+    int Start(Game& game);
+    bool Frame(Game& game);
+    int Finish(Game& game);
+    void RunUpdate(Game& game, const GameTime& time);
+#ifdef __EMSCRIPTEN__
+    static void WebFrame(void* game);
+#endif
 };
 
 Game::Game() : impl_(std::make_unique<Impl>()) {}
@@ -221,8 +252,35 @@ static bool WantConsole(ConsoleMode mode, const detail::DebugOptions& options) {
 
 int Game::Run() {
     Impl& s = *impl_;
+    if (const int failed = s.Start(*this)) return failed;
+#ifdef __EMSCRIPTEN__
+    // The browser owns the loop: it calls WebFrame on a timer, about 1/step times a second.
+    // A timer, not requestAnimationFrame, which some embedded browsers never run. Run does
+    // not return here; Finish runs when the game exits.
+    emscripten_set_main_loop_arg(&Impl::WebFrame, this, static_cast<int>(1.0 / s.run.step + 0.5), true);
+    return 0;
+#else
+    while (s.Frame(*this)) {
+    }
+    return s.Finish(*this);
+#endif
+}
+
+#ifdef __EMSCRIPTEN__
+void Game::Impl::WebFrame(void* game) {
+    Game& g = *static_cast<Game*>(game);
+    if (g.impl_->Frame(g)) return;
+    emscripten_cancel_main_loop();
+    g.impl_->Finish(g);
+}
+#endif
+
+int Game::Impl::Start(Game& game) {
+    Impl& s = *this;
     const GameSettings& cfg = s.settings;
-    const detail::DebugOptions debug = detail::DebugOptions::FromEnvironment();
+    run = RunState{};
+    run.debug = detail::DebugOptions::FromEnvironment();
+    const detail::DebugOptions& debug = run.debug;
     s.exitRequested = false;
 
     if (WantConsole(cfg.console, debug)) detail::ShowConsole();
@@ -256,14 +314,14 @@ int Game::Run() {
     s.ApplyFullscreenMode();
     if (startFullscreen && !SDL_SetWindowFullscreen(s.window, true))
         SDL_Log("coldx.core: could not start fullscreen: %s", SDL_GetError());
-    // A windowed start stays hidden until its first frame is presented (below). Shown now, it
+    // A windowed start stays hidden until its first frame is presented (Frame). Shown now, it
     // would sit empty while the GPU starts and the game loads, then snap to the first frame.
     // A fullscreen start is shown now, so the mode change happens before the swapchain exists.
-    bool shown = debug.headless;
+    run.shown = debug.headless;
     if (!debug.headless && startFullscreen) {
         SDL_ShowWindow(s.window);
         SDL_SyncWindow(s.window);
-        shown = true;
+        run.shown = true;
     }
     SDL_Window* presentTo = debug.headless ? nullptr : s.window;
     s.ApplyPresentation();
@@ -280,124 +338,131 @@ int Game::Run() {
     s.ApplyPresentation();
     detail::Audio& audio = detail::Audio::Get();
     audio.Start(debug.headless);
-    detail::InputScript script;
-    script.Load(debug.inputPath);
+    run.script.Load(debug.inputPath);
 
     s.reportedWidth = s.graphics->BackBufferWidth();
     s.reportedHeight = s.graphics->BackBufferHeight();
 
-    Initialize();
+    game.Initialize();
     s.components->InitializeAll();
-    LoadContent();
+    game.LoadContent();
 
-    const double step = cfg.targetElapsedSeconds > 0.0 ? cfg.targetElapsedSeconds : 1.0 / 60.0;
-    const int maxUpdates = std::max(1, cfg.maxUpdatesPerFrame);
-    const double maxElapsed = step * maxUpdates;
+    run.step = cfg.targetElapsedSeconds > 0.0 ? cfg.targetElapsedSeconds : 1.0 / 60.0;
+    run.maxElapsed = run.step * std::max(1, cfg.maxUpdatesPerFrame);
+    run.previous = SDL_GetTicksNS();
+    return 0;
+}
 
-    double total = 0.0;
-    double accumulator = 0.0;
-    long long updates = 0;
-    long long frames = 0;
-    long long slowFrames = 0;
-    Uint64 previous = SDL_GetTicksNS();
+// Every Update goes through here: scripted input, then the per-Update input copies. A
+// scripted exit stops before the Update it is numbered for.
+void Game::Impl::RunUpdate(Game& game, const GameTime& time) {
+    detail::Input& input = detail::Input::Get();
+    if (run.script.Apply(static_cast<int>(run.updates + 1), input)) {
+        exitRequested = true;
+        return;
+    }
+    ++run.updates;
+    input.BeginUpdate();
+    game.Update(time);
+    components->UpdateAll(time);
+}
 
-    // Every Update goes through here: scripted input, then the per-Update input copies. A
-    // scripted exit stops before the Update it is numbered for.
-    auto runUpdate = [&](const GameTime& time) {
-        if (script.Apply(static_cast<int>(updates + 1), input)) {
+bool Game::Impl::Frame(Game& game) {
+    Impl& s = *this;
+    const GameSettings& cfg = s.settings;
+    detail::Input& input = detail::Input::Get();
+
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        input.HandleEvent(event);
+        switch (event.type) {
+        case SDL_EVENT_QUIT:
             s.exitRequested = true;
-            return;
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            // Headless, the back buffer does not follow the hidden window. With a virtual
+            // resolution it does not follow the window at all.
+            if (!s.headless && s.settings.virtualWidth <= 0) s.ReportSize(game, event.window.data1, event.window.data2);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            game.OnFocusChanged(true);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            game.OnFocusChanged(false);
+            break;
+        default:
+            break;
         }
-        ++updates;
-        input.BeginUpdate();
-        Update(time);
-        s.components->UpdateAll(time);
-    };
-
-    while (!s.exitRequested) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            input.HandleEvent(event);
-            switch (event.type) {
-            case SDL_EVENT_QUIT:
-                s.exitRequested = true;
-                break;
-            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-                // Headless, the back buffer does not follow the hidden window. With a virtual
-                // resolution it does not follow the window at all.
-                if (!s.headless && s.settings.virtualWidth <= 0) s.ReportSize(*this, event.window.data1, event.window.data2);
-                break;
-            case SDL_EVENT_WINDOW_FOCUS_GAINED:
-                OnFocusChanged(true);
-                break;
-            case SDL_EVENT_WINDOW_FOCUS_LOST:
-                OnFocusChanged(false);
-                break;
-            default:
-                break;
-            }
-        }
-        if (s.exitRequested) break;
-
-        const Uint64 now = SDL_GetTicksNS();
-        const double elapsed = std::min(static_cast<double>(now - previous) / 1e9, maxElapsed);
-        previous = now;
-
-        GameTime drawTime;
-        if (cfg.fixedTimeStep) {
-            accumulator = std::min(accumulator + elapsed, maxElapsed);
-            if (accumulator < step && !cfg.drawBetweenUpdates) {
-                SDL_DelayPrecise(static_cast<Uint64>((step - accumulator) * 1e9));
-                continue;
-            }
-            const bool slow = accumulator >= 2.0 * step;
-            if (slow) ++slowFrames;
-            while (accumulator >= step && !s.exitRequested) {
-                accumulator -= step;
-                total += step;
-                runUpdate(GameTime(static_cast<float>(step), total, slow));
-            }
-            drawTime = GameTime(static_cast<float>(step), total, slow,
-                                cfg.drawBetweenUpdates ? static_cast<float>(std::min(accumulator / step, 0.999)) : 0.0f);
-        } else {
-            total += elapsed;
-            drawTime = GameTime(static_cast<float>(elapsed), total, false);
-            runUpdate(drawTime);
-        }
-        if (s.exitRequested) break;
-
-        if (detail::GraphicsAccess::BeginFrame(*s.graphics)) {
-            Draw(drawTime);
-            s.components->DrawAll(drawTime);
-            ++frames;
-        } else if (SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) {
-            // Nothing is presented while minimized, so nothing else paces the loop.
-            SDL_Delay(16);
-        }
-        detail::GraphicsAccess::EndFrame(*s.graphics);
-        if (!shown) {
-            SDL_ShowWindow(s.window);
-            SDL_SyncWindow(s.window);
-            shown = true;
-        }
-        audio.Pump();
-
-        if (debug.frames > 0 && frames >= debug.frames) s.exitRequested = true;
     }
+    if (s.exitRequested) return false;
 
+    const Uint64 now = SDL_GetTicksNS();
+    const double elapsed = std::min(static_cast<double>(now - run.previous) / 1e9, run.maxElapsed);
+    run.previous = now;
+
+    GameTime drawTime;
+    if (cfg.fixedTimeStep) {
+        run.accumulator = std::min(run.accumulator + elapsed, run.maxElapsed);
+        if (run.accumulator < run.step && !cfg.drawBetweenUpdates) {
+#ifndef __EMSCRIPTEN__
+            SDL_DelayPrecise(static_cast<Uint64>((run.step - run.accumulator) * 1e9));
+#endif
+            // On the web nothing may block: the browser's timer brings the next frame.
+            return true;
+        }
+        const bool slow = run.accumulator >= 2.0 * run.step;
+        if (slow) ++run.slowFrames;
+        while (run.accumulator >= run.step && !s.exitRequested) {
+            run.accumulator -= run.step;
+            run.total += run.step;
+            RunUpdate(game, GameTime(static_cast<float>(run.step), run.total, slow));
+        }
+        drawTime = GameTime(static_cast<float>(run.step), run.total, slow,
+                            cfg.drawBetweenUpdates ? static_cast<float>(std::min(run.accumulator / run.step, 0.999)) : 0.0f);
+    } else {
+        run.total += elapsed;
+        drawTime = GameTime(static_cast<float>(elapsed), run.total, false);
+        RunUpdate(game, drawTime);
+    }
+    if (s.exitRequested) return false;
+
+    if (detail::GraphicsAccess::BeginFrame(*s.graphics)) {
+        game.Draw(drawTime);
+        s.components->DrawAll(drawTime);
+        ++run.frames;
+    } else if (SDL_GetWindowFlags(s.window) & SDL_WINDOW_MINIMIZED) {
+#ifndef __EMSCRIPTEN__
+        // Nothing is presented while minimized, so nothing else paces the loop.
+        SDL_Delay(16);
+#endif
+    }
+    detail::GraphicsAccess::EndFrame(*s.graphics);
+    if (!run.shown) {
+        SDL_ShowWindow(s.window);
+        SDL_SyncWindow(s.window);
+        run.shown = true;
+    }
+    detail::Audio::Get().Pump();
+
+    if (run.debug.frames > 0 && run.frames >= run.debug.frames) s.exitRequested = true;
+    return !s.exitRequested;
+}
+
+int Game::Impl::Finish(Game& game) {
+    Impl& s = *this;
     SDL_Log("coldx.core: exit after %lld frames, %lld updates, %lld slow frames, %.3fs game time",
-            frames, updates, slowFrames, total);
-    if (!debug.capturePath.empty()) {
-        if (detail::GraphicsAccess::SaveBackBuffer(*s.graphics, debug.capturePath))
+            run.frames, run.updates, run.slowFrames, run.total);
+    if (!run.debug.capturePath.empty()) {
+        if (detail::GraphicsAccess::SaveBackBuffer(*s.graphics, run.debug.capturePath))
             SDL_Log("coldx.core: captured %dx%d to %s", s.graphics->BackBufferWidth(),
-                    s.graphics->BackBufferHeight(), debug.capturePath.c_str());
+                    s.graphics->BackBufferHeight(), run.debug.capturePath.c_str());
     }
 
-    OnExiting();
+    game.OnExiting();
     s.components->UnloadAll();
-    UnloadContent();
-    audio.Stop();
-    input.Stop();
+    game.UnloadContent();
+    detail::Audio::Get().Stop();
+    detail::Input::Get().Stop();
 
     detail::GraphicsAccess::ReleaseWindow(*s.graphics);
     SDL_DestroyWindow(s.window);
