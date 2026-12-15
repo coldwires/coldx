@@ -2,11 +2,51 @@
 
 #include <SDL3/SDL.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 #include "storage_names.h"
 
 namespace coldx {
 
 namespace {
+
+#ifdef __EMSCRIPTEN__
+// In a browser SDL_GetPrefPath is under /libsdl, in memory. This puts the browser's
+// IndexedDB under it and waits (JSPI) for what an earlier visit saved, once a page. 1 when
+// it did, 0 when the browser keeps nothing (logged).
+EM_ASYNC_JS(int, coldx_storage_mount, (), {
+    try {
+        if (!FS.analyzePath('/libsdl').exists) FS.mkdir('/libsdl');
+        FS.mount(IDBFS, {}, '/libsdl');
+    } catch (e) {
+        console.warn('coldx: saves will not outlive this page: ' + e);
+        return 0;
+    }
+    return await new Promise(function (done) {
+        FS.syncfs(true, function (e) {
+            if (e) console.warn('coldx: earlier saves could not be read: ' + e);
+            done(e ? 0 : 1);
+        });
+    });
+});
+
+// Writes what is under /libsdl to IndexedDB, and waits until it is there.
+EM_ASYNC_JS(int, coldx_storage_flush, (), {
+    return await new Promise(function (done) {
+        FS.syncfs(false, function (e) { done(e ? 0 : 1); });
+    });
+});
+
+bool Flush() {
+    if (coldx_storage_flush()) return true;
+    SDL_Log("coldx.core: Storage: the browser did not keep the change");
+    return false;
+}
+#else
+bool Flush() { return true; }
+#endif
 
 std::string company;
 std::string name;
@@ -38,6 +78,10 @@ void SetStorageNames(const std::string& companyName, const std::string& gameName
     company = companyName;
     name = gameName;
     named = true;
+#ifdef __EMSCRIPTEN__
+    static const bool mounted = coldx_storage_mount() != 0;
+    (void)mounted;
+#endif
 }
 
 } // namespace detail
@@ -70,7 +114,7 @@ bool Storage::WriteFile(std::string_view file, std::string_view contents) {
         SDL_RemovePath(temporary.c_str());
         return false;
     }
-    return true;
+    return Flush();
 }
 
 std::optional<std::string> Storage::ReadFile(std::string_view file) {
@@ -95,7 +139,7 @@ bool Storage::Exists(std::string_view file) {
 
 bool Storage::Remove(std::string_view file) {
     const std::string path = PathOf(file);
-    return !path.empty() && Exists(file) && SDL_RemovePath(path.c_str());
+    return !path.empty() && Exists(file) && SDL_RemovePath(path.c_str()) && Flush();
 }
 
 } // namespace coldx

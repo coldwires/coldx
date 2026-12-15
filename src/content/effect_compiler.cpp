@@ -193,6 +193,20 @@ std::string FindTool(const char* variable, const char* exe) {
     return exe;
 }
 
+// Tint is not in the Vulkan SDK: COLDX_TINT, then tint in TINT_DIR, then PATH.
+std::string FindTint() {
+    if (const char* set = SDL_getenv("COLDX_TINT"); set && *set) return set;
+    if (const char* dir = SDL_getenv("TINT_DIR"); dir && *dir) {
+        fs::path candidate = fs::path(dir) / "tint";
+#ifdef _WIN32
+        candidate += ".exe";
+#endif
+        std::error_code ec;
+        if (fs::is_regular_file(candidate, ec)) return candidate.string();
+    }
+    return "tint";
+}
+
 bool ReadAll(const fs::path& path, std::vector<std::uint8_t>& out) {
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
@@ -324,6 +338,43 @@ bool Reflect(const Json& r, effect_format::Compiled& out, std::string& error) {
     return true;
 }
 
+// The WGSL side, from the second SPIR-V's reflection and Tint's text: each parameter's
+// WGSL offset, which must be where a WGSL struct of the same members in the same order puts
+// it (the backend writes there, and Tint lays the struct out by WGSL's own rules), and each
+// texture at binding 2 x slot with its sampler after it.
+bool ReflectWgsl(const Json& r, const std::string& wgsl, effect_format::Compiled& out, std::string& error) {
+    std::map<std::string, std::uint32_t> offsets;
+    if (const Json* ubos = r.Get("ubos"); ubos && !ubos->items.empty()) {
+        const Json* types = r.Get("types");
+        const Json* type = types ? types->Get(ubos->items[0].Text("type")) : nullptr;
+        if (const Json* members = type ? type->Get("members") : nullptr)
+            for (const Json& m : members->items) offsets[m.Text("name")] = static_cast<std::uint32_t>(m.Int("offset", 0));
+    }
+    std::size_t end = 0;
+    for (effect_format::Parameter& p : out.parameters) {
+        const std::size_t align = effect_format::WgslAlignOf(p.type);
+        const std::size_t natural = (end + align - 1) / align * align;
+        const auto found = offsets.find(p.name);
+        if (found == offsets.end() || found->second != natural || natural > 0xffff) {
+            error = "parameter " + p.name + ": its place in the block on WebGPU could not be worked out";
+            return false;
+        }
+        p.wgslOffset = static_cast<std::uint32_t>(natural);
+        end = natural + effect_format::SizeOf(p.type);
+    }
+    for (const effect_format::Texture& t : out.textures) {
+        const std::string image = "@group(2u) @binding(" + std::to_string(t.slot * 2) + "u) var " + t.name + "_image ";
+        const std::string sampler = "@group(2u) @binding(" + std::to_string(t.slot * 2 + 1) + "u) var " + t.name + "_sampler ";
+        if (wgsl.find(image) == std::string::npos || wgsl.find(sampler) == std::string::npos) {
+            error = "texture " + t.name + ": Tint did not put it at binding " + std::to_string(t.slot * 2) +
+                    " and its sampler at " + std::to_string(t.slot * 2 + 1) + " of group 2";
+            return false;
+        }
+    }
+    out.wgsl.assign(wgsl.begin(), wgsl.end());
+    return true;
+}
+
 } // namespace
 
 bool CompileEffect(const std::string& path, std::vector<std::uint8_t>& out, std::string& error) {
@@ -375,6 +426,42 @@ bool CompileEffect(const std::string& path, std::vector<std::uint8_t>& out, std:
         return false;
     }
     if (!Reflect(r, compiled, error)) return false;
+
+    // WebGPU: SPIR-V again, in GL's block layout (WGSL's own for these types, where HLSL's and
+    // dxc's default Vulkan one pack a float2 at byte 4), through Tint. Without Tint the effect still builds, and the web draws it with the
+    // built-in shader.
+    const std::string tint = FindTint();
+    const std::string webSpirv = (work.path / "web.spv").string();
+    const std::string webJson = (work.path / "web.json").string();
+    const std::string wgsl = (work.path / "effect.wgsl").string();
+    std::string output;
+    bool started = false;
+    if (!RunProgram({tint, "--help"}, output, started) && !started) {
+        SDL_Log("coldxc: Tint not found (set COLDX_TINT or TINT_DIR): %s will not draw on WebGPU", path.c_str());
+        out = effect_format::Encode(compiled);
+        return true;
+    }
+    const std::vector<std::vector<std::string>> web = {
+        {dxc, "-T", "ps_6_0", "-E", "main", "-spirv", "-fspv-target-env=vulkan1.0", "-fvk-use-gl-layout", "-I", inc, path,
+         "-Fo", webSpirv},
+        {spirvCross, webSpirv, "--reflect", "--output", webJson},
+        {tint, webSpirv, "--format", "wgsl", "-o", wgsl},
+    };
+    for (const auto& step : web) {
+        if (!RunProgram(step, output, started)) {
+            error = fs::path(step[0]).stem().string() + " (for WebGPU): " + output;
+            while (!error.empty() && (error.back() == '\n' || error.back() == '\r')) error.pop_back();
+            return false;
+        }
+    }
+    std::vector<std::uint8_t> webReflection, wgslText;
+    Json w;
+    if (!ReadAll(webJson, webReflection) || !ReadAll(wgsl, wgslText) ||
+        !JsonParser(std::string(webReflection.begin(), webReflection.end())).Parse(w)) {
+        error = "a compiler step for WebGPU wrote no output";
+        return false;
+    }
+    if (!ReflectWgsl(w, std::string(wgslText.begin(), wgslText.end()), compiled, error)) return false;
     out = effect_format::Encode(compiled);
     return true;
 }

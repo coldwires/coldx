@@ -25,6 +25,9 @@ set_tests_properties(content.effect_build PROPERTIES SKIP_RETURN_CODE 77)
 # Only paths that were found: a missing tool reaches the test as "COLDX_DXC-NOTFOUND", which
 # looks set, and the test would try to run it rather than skip.
 if(COLDX_DXC AND COLDX_SPIRV_CROSS)
-    set_tests_properties(content.effect_build PROPERTIES
-        ENVIRONMENT "COLDX_DXC=${COLDX_DXC};COLDX_SPIRV_CROSS=${COLDX_SPIRV_CROSS}")
+    set(effect_tools "COLDX_DXC=${COLDX_DXC};COLDX_SPIRV_CROSS=${COLDX_SPIRV_CROSS}")
+    if(COLDX_TINT)
+        list(APPEND effect_tools "COLDX_TINT=${COLDX_TINT}")
+    endif()
+    set_tests_properties(content.effect_build PROPERTIES ENVIRONMENT "${effect_tools}")
 endif()

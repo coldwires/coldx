@@ -60,9 +60,6 @@ struct Game::Impl {
     bool Frame(Game& game);
     int Finish(Game& game);
     void RunUpdate(Game& game, const GameTime& time);
-#ifdef __EMSCRIPTEN__
-    static void WebFrame(void* game);
-#endif
 };
 
 Game::Game() : impl_(std::make_unique<Impl>()) {}
@@ -253,27 +250,15 @@ static bool WantConsole(ConsoleMode mode, const detail::DebugOptions& options) {
 int Game::Run() {
     Impl& s = *impl_;
     if (const int failed = s.Start(*this)) return failed;
-#ifdef __EMSCRIPTEN__
-    // The browser owns the loop: it calls WebFrame on a timer, about 1/step times a second.
-    // A timer, not requestAnimationFrame, which some embedded browsers never run. Run does
-    // not return here; Finish runs when the game exits.
-    emscripten_set_main_loop_arg(&Impl::WebFrame, this, static_cast<int>(1.0 / s.run.step + 0.5), true);
-    return 0;
-#else
     while (s.Frame(*this)) {
+#ifdef __EMSCRIPTEN__
+        // The browser draws the canvas and runs its events only while the wasm is suspended
+        // (JSPI). Frame's own wait does it too, on a timer, but not when it does not wait.
+        emscripten_sleep(0);
+#endif
     }
     return s.Finish(*this);
-#endif
 }
-
-#ifdef __EMSCRIPTEN__
-void Game::Impl::WebFrame(void* game) {
-    Game& g = *static_cast<Game*>(game);
-    if (g.impl_->Frame(g)) return;
-    emscripten_cancel_main_loop();
-    g.impl_->Finish(g);
-}
-#endif
 
 int Game::Impl::Start(Game& game) {
     Impl& s = *this;
@@ -404,10 +389,12 @@ bool Game::Impl::Frame(Game& game) {
     if (cfg.fixedTimeStep) {
         run.accumulator = std::min(run.accumulator + elapsed, run.maxElapsed);
         if (run.accumulator < run.step && !cfg.drawBetweenUpdates) {
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+            // A timer, not requestAnimationFrame, which some embedded browsers never run.
+            emscripten_sleep(static_cast<unsigned>((run.step - run.accumulator) * 1000.0));
+#else
             SDL_DelayPrecise(static_cast<Uint64>((run.step - run.accumulator) * 1e9));
 #endif
-            // On the web nothing may block: the browser's timer brings the next frame.
             return true;
         }
         const bool slow = run.accumulator >= 2.0 * run.step;

@@ -1,3 +1,23 @@
+# In a browser: the tests that draw, and the loop's, as pages on cmake/web_test_shell.html,
+# which tools/web_tests.py opens in headless Edge on WebGPU and on the CPU renderer. Not
+# the ones that read files from the build machine (font, audio) or need a desktop. And
+# storage_web, which the runner opens twice: saves must outlive the page.
+if(EMSCRIPTEN)
+    set(shell ${PROJECT_SOURCE_DIR}/cmake/web_test_shell.html)
+    foreach(name render sprite scaling readback effect loop storage_web)
+        add_executable(coldx_core_${name}_test ${name}_test.cpp)
+        target_link_libraries(coldx_core_${name}_test PRIVATE coldx::core SDL3::SDL3-static)
+        target_include_directories(coldx_core_${name}_test PRIVATE ${PROJECT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/..
+                                   ${PROJECT_SOURCE_DIR}/shaders/examples)
+        coldx_set_warnings(coldx_core_${name}_test)
+        set_target_properties(coldx_core_${name}_test PROPERTIES SUFFIX ".html" LINK_DEPENDS ${shell})
+        target_link_options(coldx_core_${name}_test PRIVATE -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 "--shell-file=${shell}"
+                            "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$Browser"
+                            "-sEXPORTED_RUNTIME_METHODS=addRunDependency,removeRunDependency,ENV")
+    endforeach()
+    return()
+endif()
+
 add_executable(coldx_core_math_test math_test.cpp)
 target_link_libraries(coldx_core_math_test PRIVATE coldx::core)
 target_include_directories(coldx_core_math_test PRIVATE ${PROJECT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/..)

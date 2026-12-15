@@ -54,7 +54,8 @@ endfunction()
 # coldx/core/effect.h) into a header in OUTPUT_DIR for Effect::FromMemory: glow.hlsl ->
 # glow.h, holding effects::glow. Like coldx_compile_shaders it is not part of the default
 # build, so the headers are committed and nobody else needs the Vulkan SDK. The same compiler
-# as coldxc's [effect], so both give the same bytes.
+# as coldxc's [effect], so both give the same bytes. With Tint found, each also carries WGSL for
+# the WebGPU backend.
 function(coldx_compile_effects target)
     cmake_parse_arguments(ARG "" "OUTPUT_DIR;TOOL" "SOURCES" ${ARGN})
     if(NOT ARG_TOOL)
@@ -66,6 +67,7 @@ function(coldx_compile_effects target)
             COMMAND ${CMAKE_COMMAND} -E false)
         return()
     endif()
+    coldx_tool_command(${ARG_TOOL} tool_command tool_depends)  # cmake/coldx_content.cmake
     set(outputs)
     foreach(source IN LISTS ARG_SOURCES)
         get_filename_component(source "${source}" ABSOLUTE)
@@ -76,8 +78,9 @@ function(coldx_compile_effects target)
         add_custom_command(
             OUTPUT "${output}"
             COMMAND ${CMAKE_COMMAND} -E env "COLDX_DXC=${COLDX_DXC}" "COLDX_SPIRV_CROSS=${COLDX_SPIRV_CROSS}"
-                $<TARGET_FILE:${ARG_TOOL}> --compile-effect "${source}" --output "${output}"
-            DEPENDS "${source}" ${ARG_TOOL}
+                "COLDX_TINT=$<$<BOOL:${COLDX_TINT}>:${COLDX_TINT}>"
+                ${tool_command} --compile-effect "${source}" --output "${output}"
+            DEPENDS "${source}" ${tool_depends}
             COMMENT "Compiling effect ${file_name}"
             VERBATIM)
         list(APPEND outputs "${output}")

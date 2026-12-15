@@ -1,10 +1,12 @@
 // The [effect] processor and coldxc --compile-effect: both give the bytes committed in the
 // example headers, the cache skips unchanged effects, a game loads what was packed, and
 // shaders SpriteBatch cannot feed fail the build with a reason. Needs dxc and spirv-cross
-// (COLDX_DXC and COLDX_SPIRV_CROSS). Without them the test is skipped.
+// (COLDX_DXC and COLDX_SPIRV_CROSS). Without them the test is skipped. Without Tint
+// (COLDX_TINT) the effects have no WGSL, and are held to the committed bytes without it.
 
 #include <coldx/coldx.h>
 #include <coldx/content/build.h>
+#include <coldx/core/effect_format.h>
 
 #include <filesystem>
 #include <fstream>
@@ -33,7 +35,20 @@ std::vector<std::uint8_t> ReadBytes(const fs::path& path) {
     return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(file), {});
 }
 
-const std::vector<std::uint8_t> Committed(std::begin(effects::grayscale), std::end(effects::grayscale));
+bool haveTint = true;
+
+// The committed effect, less its WGSL when this machine cannot make it.
+std::vector<std::uint8_t> Expected() {
+    std::vector<std::uint8_t> committed(std::begin(effects::grayscale), std::end(effects::grayscale));
+    if (haveTint) return committed;
+    effect_format::Compiled c;
+    std::string error;
+    if (!effect_format::Decode(committed.data(), committed.size(), c, error)) return {};
+    c.wgsl.clear();
+    for (effect_format::Parameter& p : c.parameters) p.wgslOffset = 0;
+    return effect_format::Encode(c);
+}
+
 
 class Driver : public Game {
 public:
@@ -77,7 +92,7 @@ void Packed(const fs::path& dir) {
         CHECK(c.Mount(options.output));
         // The packed effect is the one coldx_compile_effects committed, byte for byte.
         const auto bytes = c.ReadBytes("fx/grayscale.fx");
-        CHECK(bytes && *bytes == Committed);
+        CHECK(bytes && *bytes == Expected());
         const Effect gray = c.Load<Effect>("fx/grayscale");
         CHECK(!gray.IsEmpty() && gray.Has("Amount"));
     };
@@ -90,7 +105,7 @@ void Packed(const fs::path& dir) {
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     CHECK(RunTool(static_cast<int>(argv.size()), argv.data()) == 0);
-    CHECK(ReadBytes(fx) == Committed);
+    CHECK(ReadBytes(fx) == Expected());
 }
 
 // Each shader is built alone. The build fails naming the file, with why.
@@ -162,6 +177,14 @@ int main() {
     }
     SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "COLDX_HEADLESS", "1", true);
     const fs::path dir = fs::temp_directory_path() / "coldx_effect_build_test";
+    // Without COLDX_TINT, a Tint in TINT_DIR or on PATH must not be found either: Expected()
+    // then leaves the WGSL out.
+    if (const char* tint = SDL_getenv("COLDX_TINT"); !tint || !*tint) {
+        std::printf("no Tint (COLDX_TINT): the WGSL is not checked\n");
+        haveTint = false;
+        SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "TINT_DIR", "", true);
+        SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "COLDX_TINT", (dir / "no-such-tint.exe").string().c_str(), true);
+    }
     fs::remove_all(dir);
     Packed(dir);
     Refused(dir);

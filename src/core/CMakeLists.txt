@@ -61,7 +61,10 @@ target_compile_definitions(coldx_core PRIVATE COLDX_DEFAULT_RENDERER="${COLDX_DE
 if(EMSCRIPTEN)
     target_sources(coldx_core PRIVATE webgpu_backend.cpp webgpu_sprite_renderer.cpp)
     target_compile_options(coldx_core PUBLIC --use-port=emdawnwebgpu)
-    target_link_options(coldx_core PUBLIC --use-port=emdawnwebgpu)
+    # JSPI: the wasm suspends while the browser runs, between frames and while a read back
+    # waits for the GPU, so Game::Run loops and returns as it does natively.
+    # IDBFS: Storage keeps saves in the browser's IndexedDB.
+    target_link_options(coldx_core PUBLIC --use-port=emdawnwebgpu -sJSPI -lidbfs.js)
 endif()
 coldx_set_warnings(coldx_core)
 # The CPU renderer and CpuMath give the same bits on every machine only if a * b + c is never

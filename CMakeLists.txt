@@ -60,7 +60,8 @@ endfunction()
 # asked (see GameSettings::console). The entry point stays main() on every platform.
 # In a browser (Emscripten) the game is a page, <target>.html beside its .js and .wasm,
 # and a content folder beside the game's CMakeLists.txt is packed into the page's files
-# at /content, where the game finds it as it would beside its executable.
+# at /content, where the game finds it as it would beside its executable, unless the game
+# packs a .rime with coldx_add_content, which then goes there instead.
 function(coldx_game target)
     if(COLDX_HARDEN)
         coldx_harden(${target})
@@ -83,7 +84,8 @@ function(coldx_game target)
                             "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$Browser"
                             "-sEXPORTED_RUNTIME_METHODS=addRunDependency,removeRunDependency")
         if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/content)
-            target_link_options(${target} PRIVATE "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/content@/content")
+            target_link_options(${target} PRIVATE
+                "$<$<NOT:$<BOOL:$<TARGET_PROPERTY:COLDX_PACKAGED>>>:--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/content@/content>")
         endif()
     endif()
 endfunction()
@@ -121,7 +123,10 @@ coldx_compile_effects(coldx_test_effects
     SOURCES tests/effects/params.hlsl
 )
 
-if(COLDX_BUILD_TESTS)
+if(COLDX_BUILD_TESTS AND EMSCRIPTEN)
+    # In a browser, the drawing tests only, as pages for tools/web_tests.py.
+    add_subdirectory(src/core/tests)
+elseif(COLDX_BUILD_TESTS)
     enable_testing()
     add_subdirectory(src/core/tests)
     add_subdirectory(src/protect/tests)
@@ -138,7 +143,7 @@ if(COLDX_BUILD_TESTS)
 endif()
 
 if(COLDX_BUILD_SAMPLES)
-    if(COLDX_BUILD_TOOLS)
+    if(COLDX_BUILD_TOOLS OR COLDX_HOST_COLDXC)
         add_subdirectory(samples/demo)  # packs its content with coldxc at build time
     endif()
     add_subdirectory(samples/hello_audio)

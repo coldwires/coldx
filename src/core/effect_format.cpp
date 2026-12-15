@@ -1,5 +1,6 @@
 #include <coldx/core/effect_format.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace coldx::effect_format {
@@ -68,6 +69,22 @@ std::size_t SizeOf(ParameterType type) {
     return 0;
 }
 
+std::size_t WgslAlignOf(ParameterType type) {
+    switch (type) {
+    case ParameterType::Float2: return 8;
+    case ParameterType::Float3:
+    case ParameterType::Float4:
+    case ParameterType::Float4x4: return 16;
+    default: return 4;
+    }
+}
+
+std::size_t WgslUniformSize(const Compiled& compiled) {
+    std::size_t end = 0;
+    for (const Parameter& p : compiled.parameters) end = std::max<std::size_t>(end, p.wgslOffset + SizeOf(p.type));
+    return (end + 15) / 16 * 16;
+}
+
 std::vector<std::uint8_t> Encode(const Compiled& c) {
     std::vector<std::uint8_t> out(Magic, Magic + 4);
     Put16(out, Version);
@@ -77,11 +94,11 @@ std::vector<std::uint8_t> Encode(const Compiled& c) {
     Put32(out, static_cast<std::uint32_t>(c.spirv.size()));
     Put32(out, static_cast<std::uint32_t>(c.dxil.size()));
     Put32(out, static_cast<std::uint32_t>(c.msl.size()));
-    Put32(out, 0);
+    Put32(out, static_cast<std::uint32_t>(c.wgsl.size()));
     for (const Parameter& p : c.parameters) {
         out.push_back(static_cast<std::uint8_t>(p.type));
         out.push_back(static_cast<std::uint8_t>(p.name.size()));
-        Put16(out, 0);
+        Put16(out, p.wgslOffset);
         Put32(out, p.offset);
         out.insert(out.end(), p.name.begin(), p.name.end());
     }
@@ -93,6 +110,7 @@ std::vector<std::uint8_t> Encode(const Compiled& c) {
     out.insert(out.end(), c.spirv.begin(), c.spirv.end());
     out.insert(out.end(), c.dxil.begin(), c.dxil.end());
     out.insert(out.end(), c.msl.begin(), c.msl.end());
+    out.insert(out.end(), c.wgsl.begin(), c.wgsl.end());
     return out;
 }
 
@@ -105,7 +123,7 @@ bool Decode(const void* data, std::size_t size, Compiled& out, std::string& erro
     }
     Reader r(bytes + 4, size - 4);
     const std::uint32_t version = r.U16();
-    if (version != Version) {
+    if (version != 1 && version != Version) {
         error = "compiled effect version " + std::to_string(version) + ", this coldx reads version " + std::to_string(Version);
         return false;
     }
@@ -115,7 +133,7 @@ bool Decode(const void* data, std::size_t size, Compiled& out, std::string& erro
     const std::uint32_t spirv = r.U32();
     const std::uint32_t dxil = r.U32();
     const std::uint32_t msl = r.U32();
-    r.U32();
+    const std::uint32_t wgsl = r.U32();  // 0 in version 1
     if (textures == 0 || textures > MaxTextures) {
         error = "an effect has 1 to " + std::to_string(MaxTextures) + " textures, not " + std::to_string(textures);
         return false;
@@ -125,7 +143,7 @@ bool Decode(const void* data, std::size_t size, Compiled& out, std::string& erro
         Parameter p;
         const std::uint32_t type = r.U8();
         const std::uint32_t length = r.U8();
-        r.U16();
+        p.wgslOffset = r.U16();
         p.offset = r.U32();
         if (!KnownType(type) || !r.Has(length)) {
             error = "damaged parameter table";
@@ -159,13 +177,14 @@ bool Decode(const void* data, std::size_t size, Compiled& out, std::string& erro
         error = "damaged texture table";
         return false;
     }
-    if (static_cast<std::uint64_t>(spirv) + dxil + msl != r.Left()) {
+    if (static_cast<std::uint64_t>(spirv) + dxil + msl + wgsl != r.Left()) {
         error = "shader sizes do not match the data";
         return false;
     }
     r.Bytes(spirv, out.spirv);
     r.Bytes(dxil, out.dxil);
     r.Bytes(msl, out.msl);
+    r.Bytes(wgsl, out.wgsl);
     return true;
 }
 

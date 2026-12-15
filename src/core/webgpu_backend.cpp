@@ -64,18 +64,71 @@ bool WebGpuTexture::Upload(const Color* pixels) {
     return true;
 }
 
-bool WebGpuTexture::Download(const Rectangle&, Color*) const {
-    static bool told = false;
-    if (!told) SDL_Log("coldx.core: reading pixels back is not available on the web yet");
-    told = true;
-    return false;
+bool WebGpuTexture::Download(const Rectangle& region, Color* out) const {
+    if (!token_ || !token_->device) return false;
+    return WebGpuReadTexture(*token_, texture_, region, out);
+}
+
+bool WebGpuReadTexture(const WebGpuToken& token, WGPUTexture texture, const Rectangle& region, Color* out) {
+    if (region.width <= 0 || region.height <= 0) return true;
+    // A buffer row is a whole multiple of 256 bytes, as WebGPU requires for copies.
+    const uint32_t rowBytes = static_cast<uint32_t>(region.width) * 4;
+    const uint32_t stride = (rowBytes + 255) / 256 * 256;
+    const uint64_t size = static_cast<uint64_t>(stride) * static_cast<uint32_t>(region.height);
+    WGPUBufferDescriptor info = WGPU_BUFFER_DESCRIPTOR_INIT;
+    info.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    info.size = size;
+    WGPUBuffer buffer = wgpuDeviceCreateBuffer(token.device, &info);
+    if (!buffer) {
+        SDL_Log("coldx.core: could not make a %u byte buffer to read pixels into", static_cast<unsigned>(size));
+        return false;
+    }
+
+    // Its own submission, ahead of the frame being recorded: so it sees what earlier frames
+    // drew, as on SDL_GPU.
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(token.device, nullptr);
+    WGPUTexelCopyTextureInfo source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    source.texture = texture;
+    source.origin = {static_cast<uint32_t>(region.x), static_cast<uint32_t>(region.y), 0};
+    WGPUTexelCopyBufferInfo destination = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    destination.buffer = buffer;
+    destination.layout.bytesPerRow = stride;
+    destination.layout.rowsPerImage = static_cast<uint32_t>(region.height);
+    const WGPUExtent3D extent{static_cast<uint32_t>(region.width), static_cast<uint32_t>(region.height), 1};
+    wgpuCommandEncoderCopyTextureToBuffer(encoder, &source, &destination, &extent);
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+    wgpuQueueSubmit(token.queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    wgpuCommandEncoderRelease(encoder);
+
+    WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
+    WGPUBufferMapCallbackInfo mapped = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mapped.mode = WGPUCallbackMode_WaitAnyOnly;
+    mapped.userdata1 = &status;
+    mapped.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void* result, void*) {
+        *static_cast<WGPUMapAsyncStatus*>(result) = s;
+    };
+    WGPUFutureWaitInfo wait = WGPU_FUTURE_WAIT_INFO_INIT;
+    wait.future = wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, size, mapped);
+    const WGPUWaitStatus waited = wgpuInstanceWaitAny(token.instance, 1, &wait, UINT64_MAX);
+    bool ok = waited == WGPUWaitStatus_Success && status == WGPUMapAsyncStatus_Success;
+    if (ok) {
+        const auto* bytes = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(buffer, 0, size));
+        ok = bytes != nullptr;
+        for (int y = 0; ok && y < region.height; ++y)
+            std::memcpy(out + static_cast<size_t>(y) * region.width, bytes + static_cast<size_t>(y) * stride, rowBytes);
+        wgpuBufferUnmap(buffer);
+    }
+    if (!ok) SDL_Log("coldx.core: reading pixels back failed (wait %d, map %d)", static_cast<int>(waited), static_cast<int>(status));
+    wgpuBufferRelease(buffer);
+    return ok;
 }
 
 std::unique_ptr<BackendTexture> WebGpuBackend::CreateTexture(int width, int height, bool renderTarget) {
     WGPUTextureDescriptor info = WGPU_TEXTURE_DESCRIPTOR_INIT;
     info.size = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
     info.format = TextureFormat;
-    info.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst |
+    info.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc |
                  (renderTarget ? WGPUTextureUsage_RenderAttachment : WGPUTextureUsage_None);
     WGPUTexture texture = wgpuDeviceCreateTexture(Device(), &info);
     if (!texture) {
@@ -106,8 +159,10 @@ std::unique_ptr<BackendTexture> WebGpuBackend::CreateTexture(int width, int heig
     return result;
 }
 
-std::unique_ptr<BackendEffect> WebGpuBackend::CreateEffect(const effect_format::Compiled&, const std::string&) {
-    return std::make_unique<WebGpuEffect>();
+// Its shader is made on first draw, as on SDL_GPU after a second Run: the WGSL is checked by
+// the browser then, and a rejection reported later still, so nothing here can fail.
+std::unique_ptr<BackendEffect> WebGpuBackend::CreateEffect(const effect_format::Compiled& compiled, const std::string& name) {
+    return std::make_unique<WebGpuEffect>(compiled, name);
 }
 
 std::unique_ptr<SpriteRenderer> WebGpuBackend::CreateSpriteRenderer() {
@@ -162,7 +217,13 @@ bool WebGpuBackend::Open(SDL_Window* window, bool, int width, int height) {
         token_ = std::make_shared<WebGpuToken>();
         token_->device = emscripten_webgpu_get_device();
         token_->queue = wgpuDeviceGetQueue(token_->device);
-        instance_ = wgpuCreateInstance(nullptr);
+        // Waiting on a future (a read back) needs TimedWaitAny.
+        const WGPUInstanceFeatureName waitAny = WGPUInstanceFeatureName_TimedWaitAny;
+        WGPUInstanceDescriptor instance = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        instance.requiredFeatureCount = 1;
+        instance.requiredFeatures = &waitAny;
+        instance_ = wgpuCreateInstance(&instance);
+        token_->instance = instance_;
         SDL_Log("coldx.core: GPU driver webgpu");
     }
 
@@ -248,6 +309,7 @@ void WebGpuBackend::Close() {
     if (token_->device) wgpuDeviceRelease(token_->device);
     token_->device = nullptr;
     token_->queue = nullptr;
+    token_->instance = nullptr;
     token_.reset();
     if (instance_) wgpuInstanceRelease(instance_);
     instance_ = nullptr;
@@ -427,11 +489,9 @@ void WebGpuBackend::SetTarget(const BackendTexture* target, int width, int heigh
     }
 }
 
-bool WebGpuBackend::ReadBackBuffer(Color*) const {
-    static bool told = false;
-    if (!told) SDL_Log("coldx.core: reading the back buffer is not available on the web yet");
-    told = true;
-    return false;
+bool WebGpuBackend::ReadBackBuffer(Color* pixels) const {
+    if (!token_ || !backBuffer_) return false;
+    return WebGpuReadTexture(*token_, backBuffer_, Rectangle(0, 0, width_, height_), pixels);
 }
 
 } // namespace coldx::detail

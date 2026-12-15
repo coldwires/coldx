@@ -293,6 +293,18 @@ void BadData() {
         std::string error;
         CHECK(effect_format::Decode(bytes.data(), bytes.size(), c, error) && c.parameters.size() == 8 && c.textures.size() == 2);
         CHECK(effect_format::Encode(c) == bytes);
+        CHECK(!c.wgsl.empty() && c.parameters[1].name == "B" && c.parameters[1].offset == 4 && c.parameters[1].wgslOffset == 8);
+        {
+            // Version 1, from before the WGSL: still read, with none.
+            effect_format::Compiled v1 = c;
+            v1.wgsl.clear();
+            for (auto& p : v1.parameters) p.wgslOffset = 0;
+            std::vector<std::uint8_t> old = effect_format::Encode(v1);
+            old[4] = 1;
+            effect_format::Compiled read;
+            CHECK(effect_format::Decode(old.data(), old.size(), read, error) && read.wgsl.empty() &&
+                  read.parameters.size() == 8 && read.parameters[1].offset == 4 && read.spirv == c.spirv);
+        }
         int refused = 0;
         for (std::size_t n = 0; n < bytes.size(); ++n) refused += effect_format::Decode(bytes.data(), n, c, error) ? 0 : 1;
         CHECK(refused == static_cast<int>(bytes.size()));

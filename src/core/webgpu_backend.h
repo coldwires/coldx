@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <webgpu/webgpu.h>
@@ -23,7 +25,13 @@ inline WGPUStringView WebGpuText(const char* s) { return WGPUStringView{s, std::
 struct WebGpuToken {
     WGPUDevice device = nullptr;
     WGPUQueue queue = nullptr;
+    WGPUInstance instance = nullptr;  // for waiting on a read back
 };
+
+// Copies region of texture out, rows top to bottom, waiting for the GPU. WebGPU only reads
+// back asynchronously, so the wait suspends the wasm until the browser has the pixels: the
+// program must be linked with JSPI (coldx_game does it). False on failure, logged.
+bool WebGpuReadTexture(const WebGpuToken& token, WGPUTexture texture, const Rectangle& region, Color* out);
 
 class WebGpuTexture final : public BackendTexture {
 public:
@@ -31,7 +39,6 @@ public:
     ~WebGpuTexture() override;
     // Written on the queue at once, so it lands before anything the frame draws.
     bool Upload(const Color* pixels) override;
-    // Not on the web yet: WebGPU reads back asynchronously, and this must return the pixels.
     bool Download(const Rectangle& region, Color* out) const override;
     WGPUTexture Handle() const { return texture_; }
     WGPUTextureView View() const { return view_; }
@@ -44,9 +51,54 @@ private:
     int height_;
 };
 
-// Effects are not on the web yet: the sprite renderer logs it once and draws with the
-// built-in shader, as for an effect that fails anywhere else.
-class WebGpuEffect final : public BackendEffect {};
+class WebGpuBackend;
+
+// An effect's WGSL fragment stage, and its pipelines, made on first use per blend state as
+// GpuEffect does. An effect compiled without Tint has no WGSL: it is logged once and the
+// built-in shader draws, as for an effect that fails anywhere else.
+class WebGpuEffect final : public BackendEffect {
+public:
+    WebGpuEffect(const effect_format::Compiled& compiled, const std::string& name) : compiled_(compiled), name_(name) {}
+    ~WebGpuEffect() override { Release(); }
+    // Null when it cannot draw, logged once.
+    WGPURenderPipeline Pipeline(WebGpuBackend& backend, BlendState blend);
+    // Its own group 2 (2 entries a texture slot) and group 3 (the parameters, when it has any).
+    WGPUBindGroupLayout TextureLayout() const { return textures_; }
+    WGPUBindGroupLayout UniformLayout() const { return uniforms_; }
+    const effect_format::Compiled& Source() const { return compiled_; }
+
+private:
+    bool Make(WebGpuBackend& backend);
+    void Release();
+    WGPUDevice Device() const { return token_ ? token_->device : nullptr; }
+
+    const effect_format::Compiled& compiled_;
+    const std::string& name_;
+    std::shared_ptr<WebGpuToken> token_;
+    WGPUShaderModule vertex_ = nullptr;
+    WGPUShaderModule fragment_ = nullptr;
+    WGPUBindGroupLayout empty_ = nullptr;
+    WGPUBindGroupLayout vertexUniforms_ = nullptr;
+    WGPUBindGroupLayout textures_ = nullptr;
+    WGPUBindGroupLayout uniforms_ = nullptr;
+    WGPUPipelineLayout layout_ = nullptr;
+    WGPURenderPipeline pipelines_[4] = {};
+    // Set by the browser when the WGSL or a pipeline is rejected, which it says later, not
+    // when they are made. Shared with that callback, which may come after this is gone.
+    std::shared_ptr<bool> rejected_ = std::make_shared<bool>(false);
+    bool failed_ = false;
+};
+
+// What the built-in sprite shader and every effect share: the WGSL module, the bind group
+// layouts as SDL_GPU lays them out (group 0 vertex textures, unused, 1 the vertex
+// uniforms, 2 a texture and sampler per slot, 3 the fragment uniforms), and the pipeline,
+// which differs only in fragment stage, layout and blend.
+WGPUShaderModule MakeWgslModule(WGPUDevice device, const char* code, std::size_t length);
+WGPUBindGroupLayout MakeEmptyLayout(WGPUDevice device);
+WGPUBindGroupLayout MakeUniformLayout(WGPUDevice device, WGPUShaderStage stage, std::uint64_t minSize);
+WGPUBindGroupLayout MakeTextureLayout(WGPUDevice device, std::size_t slots);
+WGPURenderPipeline MakeSpritePipeline(WGPUDevice device, WGPUPipelineLayout layout, WGPUShaderModule vertex,
+                                      WGPUShaderModule fragment, BlendState blend);
 
 // Draws into backBuffer, then, at the end of the frame, onto the canvas through a pipeline
 // of its own (WebGPU has no blit): letterboxed and scaled as Presentation says.
