@@ -9,6 +9,7 @@ if(COLDX_HARDEN)
 endif()
 coldx_add_content(coldx_protected_game
     PROJECT content/content.coldx
+    OUTPUT protected.rime
     KEY_FILE test.key
     BUILD_ID "protected-test-build")
 
@@ -18,6 +19,6 @@ add_test(NAME protect.identify.game
     COMMAND coldxc --project ${CMAKE_CURRENT_SOURCE_DIR}/content/content.coldx --identify $<TARGET_FILE:coldx_protected_game>)
 add_test(NAME protect.identify.package
     COMMAND coldxc --project ${CMAKE_CURRENT_SOURCE_DIR}/content/content.coldx
-        --identify $<TARGET_FILE_DIR:coldx_protected_game>/content.rime)
+        --identify $<TARGET_FILE_DIR:coldx_protected_game>/protected.rime)
 set_tests_properties(protect.identify.game protect.identify.package PROPERTIES
     PASS_REGULAR_EXPRESSION "fingerprint 0x[0-9a-f]+" TIMEOUT 60)

@@ -1,0 +1,31 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "linux",
+      "displayName": "Linux, Release",
+      "generator": "Ninja",
+      "binaryDir": "$env{BUILDS}/${sourceDirName}/linux/cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "$env{BUILDS}/${sourceDirName}/linux/$<CONFIG>"
+      },
+      "condition": { "type": "notEquals", "lhs": "$env{BUILDS}", "rhs": "" }
+    },
+    {
+      "name": "windows",
+      "displayName": "Windows, MSVC x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "$env{BUILDS}/${sourceDirName}/windows/cmake",
+      "cacheVariables": {
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "$env{BUILDS}/${sourceDirName}/windows/$<CONFIG>"
+      },
+      "condition": { "type": "notEquals", "lhs": "$env{BUILDS}", "rhs": "" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux", "configurePreset": "linux" },
+    { "name": "windows", "configurePreset": "windows", "configuration": "Release" }
+  ]
+}

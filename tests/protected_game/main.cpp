@@ -16,6 +16,9 @@ public:
 protected:
     void LoadContent() override {
         Content().SetLooseFiles(LooseFiles::Never);
+        // Its own package name: every program's output shares one folder, and the demo's
+        // content.rime is there too.
+        Content().SetRootDirectory("protected");
         const Texture2D sheet = Content().Load<Texture2D>("sheet");
         const auto notes = Content().ReadBytes("notes.txt");
         const bool ok = sheet.Width() == 144 && sheet.Height() == 128 && notes &&
