@@ -69,9 +69,9 @@ private:
     SDL_Surface* surface_;
 };
 
-// Runs scene for two frames with nothing shown and returns its last frame. name keeps
+// Runs scene for `frames` frames (two unless given) with nothing shown and returns its last frame. name keeps
 // captures from different tests and backends apart in the temp folder.
-inline Frame RunAndCapture(Scene& scene, const std::string& name) {
+inline Frame RunAndCapture(Scene& scene, const std::string& name, int frames = 2) {
     const char* renderer = SDL_getenv("COLDX_RENDERER");
     const char* driver = renderer && std::string(renderer) == "cpu" ? renderer : SDL_getenv("SDL_GPU_DRIVER");
     const std::string file = "coldx_" + name + "_" + (driver ? driver : "default") + ".png";
@@ -80,7 +80,7 @@ inline Frame RunAndCapture(Scene& scene, const std::string& name) {
 
     SDL_Environment* env = SDL_GetEnvironment();
     SDL_SetEnvironmentVariable(env, "COLDX_HEADLESS", "1", true);
-    SDL_SetEnvironmentVariable(env, "COLDX_FRAMES", "2", true);
+    SDL_SetEnvironmentVariable(env, "COLDX_FRAMES", std::to_string(frames).c_str(), true);
     SDL_SetEnvironmentVariable(env, "COLDX_CAPTURE", capture.c_str(), true);
 
     CHECK(scene.Run() == 0);

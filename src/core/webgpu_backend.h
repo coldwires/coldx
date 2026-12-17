@@ -16,6 +16,8 @@ namespace coldx::detail {
 // Whether the page handed coldx a WebGPU device (cmake/web_shell.html asks for one before
 // the game starts). Without one GraphicsDevice falls back to the CPU renderer.
 bool WebGpuDeviceReady();
+// A number no other WebGPU texture or effect has had (their Serial).
+std::uint64_t NextWebGpuSerial();
 std::unique_ptr<RenderBackend> CreateWebGpuBackend();
 
 inline WGPUStringView WebGpuText(const char* s) { return WGPUStringView{s, std::strlen(s)}; }
@@ -42,9 +44,13 @@ public:
     bool Download(const Rectangle& region, Color* out) const override;
     WGPUTexture Handle() const { return texture_; }
     WGPUTextureView View() const { return view_; }
+    // Never the same for two textures, unlike an address, which a new texture can reuse:
+    // the sprite renderer keys its cached bind groups on it.
+    std::uint64_t Serial() const { return serial_; }
 
 private:
     std::shared_ptr<WebGpuToken> token_;
+    std::uint64_t serial_;
     WGPUTexture texture_;
     WGPUTextureView view_;
     int width_;
@@ -58,7 +64,7 @@ class WebGpuBackend;
 // built-in shader draws, as for an effect that fails anywhere else.
 class WebGpuEffect final : public BackendEffect {
 public:
-    WebGpuEffect(const effect_format::Compiled& compiled, const std::string& name) : compiled_(compiled), name_(name) {}
+    WebGpuEffect(const effect_format::Compiled& compiled, const std::string& name);
     ~WebGpuEffect() override { Release(); }
     // Null when it cannot draw, logged once.
     WGPURenderPipeline Pipeline(WebGpuBackend& backend, BlendState blend);
@@ -66,6 +72,8 @@ public:
     WGPUBindGroupLayout TextureLayout() const { return textures_; }
     WGPUBindGroupLayout UniformLayout() const { return uniforms_; }
     const effect_format::Compiled& Source() const { return compiled_; }
+    // As WebGpuTexture's, for the same cache.
+    std::uint64_t Serial() const { return serial_; }
 
 private:
     bool Make(WebGpuBackend& backend);
@@ -87,6 +95,7 @@ private:
     // when they are made. Shared with that callback, which may come after this is gone.
     std::shared_ptr<bool> rejected_ = std::make_shared<bool>(false);
     bool failed_ = false;
+    std::uint64_t serial_;
 };
 
 // What the built-in sprite shader and every effect share: the WGSL module, the bind group
@@ -95,6 +104,8 @@ private:
 // which differs only in fragment stage, layout and blend.
 WGPUShaderModule MakeWgslModule(WGPUDevice device, const char* code, std::size_t length);
 WGPUBindGroupLayout MakeEmptyLayout(WGPUDevice device);
+// Uniforms are bound at an offset given with each draw (a dynamic offset): every draw's
+// live in one buffer.
 WGPUBindGroupLayout MakeUniformLayout(WGPUDevice device, WGPUShaderStage stage, std::uint64_t minSize);
 WGPUBindGroupLayout MakeTextureLayout(WGPUDevice device, std::size_t slots);
 WGPURenderPipeline MakeSpritePipeline(WGPUDevice device, WGPUPipelineLayout layout, WGPUShaderModule vertex,
@@ -133,6 +144,8 @@ public:
     WGPUTextureView CurrentTarget() const { return inFrame_ ? target_ : nullptr; }
     int CurrentTargetWidth() const { return targetWidth_; }
     int CurrentTargetHeight() const { return targetHeight_; }
+    // Counts frames begun, so what is reused across frames knows when one starts.
+    std::uint64_t FrameNumber() const { return frameNumber_; }
     // Released once the frame is submitted: the frame's commands still use it until then.
     void ReleaseAfterFrame(WGPUBuffer buffer) { frameBuffers_.push_back(buffer); }
     void ReleaseAfterFrame(WGPUBindGroup group) { frameGroups_.push_back(group); }
@@ -142,6 +155,7 @@ private:
     void ConfigureSurface(int width, int height);
     WGPURenderPipeline PresentPipeline(bool smooth);
     void ReleaseFrameObjects();
+    void ReleasePresentGroups();
 
     SDL_Window* window_ = nullptr;
     std::shared_ptr<WebGpuToken> token_;
@@ -164,6 +178,9 @@ private:
     int targetHeight_ = 0;
     std::vector<WGPUBuffer> frameBuffers_;
     std::vector<WGPUBindGroup> frameGroups_;
+    std::uint64_t frameNumber_ = 0;
+    // Presenting's bind group per filter, made once for each back buffer.
+    WGPUBindGroup presentGroups_[2] = {};
     // Presenting: a pipeline per filter, made on first use, and their samplers.
     WGPUBindGroupLayout presentLayout_ = nullptr;
     WGPURenderPipeline presentPipelines_[2] = {};

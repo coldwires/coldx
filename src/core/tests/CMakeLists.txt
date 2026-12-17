@@ -4,7 +4,7 @@
 # storage_web, which the runner opens twice: saves must outlive the page.
 if(EMSCRIPTEN)
     set(shell ${PROJECT_SOURCE_DIR}/cmake/web_test_shell.html)
-    foreach(name render sprite scaling readback effect loop storage_web)
+    foreach(name render sprite scaling readback effect batches loop storage_web)
         add_executable(coldx_core_${name}_test ${name}_test.cpp)
         target_link_libraries(coldx_core_${name}_test PRIVATE coldx::core SDL3::SDL3-static)
         target_include_directories(coldx_core_${name}_test PRIVATE ${PROJECT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/..
@@ -49,6 +49,8 @@ coldx_core_render_test(scaling scaling_test.cpp)
 coldx_core_render_test(readback readback_test.cpp)
 coldx_core_render_test(effect effect_test.cpp)
 target_include_directories(coldx_core_effect_test PRIVATE ${PROJECT_SOURCE_DIR}/shaders/examples)
+coldx_core_render_test(batches batches_test.cpp)
+target_include_directories(coldx_core_batches_test PRIVATE ${PROJECT_SOURCE_DIR}/shaders/examples)
 target_include_directories(coldx_core_scaling_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_include_directories(coldx_core_font_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 target_compile_definitions(coldx_core_font_test PRIVATE

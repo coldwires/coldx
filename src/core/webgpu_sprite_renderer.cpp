@@ -1,5 +1,7 @@
 #include <cstddef>
 #include <cstring>
+#include <map>
+#include <vector>
 
 #include <SDL3/SDL.h>
 
@@ -16,6 +18,8 @@ namespace coldx::detail {
 namespace {
 
 constexpr uint32_t InitialCapacity = 2048;
+// A cached bind group not used for this many frames is let go: its textures may be gone.
+constexpr uint64_t CacheFrames = 120;
 constexpr int BlendStateCount = 4;
 constexpr int SamplerCount = 4;
 
@@ -90,8 +94,14 @@ private:
     WGPURenderPipeline Pipeline(BlendState blend);
     WGPUSampler Sampler(SamplerState sampler);
     bool EnsureIndices(uint32_t quadCount);
-    WGPUBuffer UniformBuffer(const void* data, uint64_t size);
-    WGPUBindGroup Group(WGPUBindGroupLayout layout, const WGPUBindGroupEntry* entries, std::size_t count);
+    void StartFrame();
+    bool Grow(WGPUBuffer& buffer, uint64_t& capacity, uint64_t needed, WGPUBufferUsage usage);
+    // Writes data at the next free place of the frame's buffer and returns where: -1 on failure.
+    int64_t PutVertices(const void* data, uint64_t size);
+    int64_t PutUniforms(const void* data, uint64_t size);
+    // A bind group made once for key and kept while it is used.
+    WGPUBindGroup Cached(const std::vector<uint64_t>& key, WGPUBindGroupLayout layout, const WGPUBindGroupEntry* entries,
+                         std::size_t count);
 
     WebGpuBackend& backend_;
     std::shared_ptr<WebGpuToken> token_;
@@ -107,6 +117,26 @@ private:
     WGPUBuffer indices_ = nullptr;
     uint32_t capacity_ = 0;
     bool failed_ = false;
+    // Every draw's vertices and uniforms go in these two, each at its own offset. They last
+    // from frame to frame: the queue runs writes and submits in order, so a frame's draws
+    // read what was written for them before the next frame writes over it. A buffer
+    // outgrown in a frame is released after it, and its successor gets a new serial.
+    WGPUBuffer vertexBuffer_ = nullptr;
+    uint64_t vertexCapacity_ = 0;
+    uint64_t vertexUsed_ = 0;
+    WGPUBuffer uniformBuffer_ = nullptr;
+    uint64_t uniformCapacity_ = 0;
+    uint64_t uniformUsed_ = 0;
+    uint64_t uniformSerial_ = 0;
+    uint64_t uniformAlign_ = 256;
+    uint64_t frame_ = 0;
+    struct CachedGroup {
+        WGPUBindGroup group;
+        uint64_t used;  // the frame it was last used in
+    };
+    std::map<std::vector<uint64_t>, CachedGroup> groups_;
+    std::vector<SpriteVertex> packed_;           // a draw's vertices, reused
+    std::vector<std::uint8_t> wgslParameters_;   // an effect's parameters, reused
 };
 
 void WebGpuSpriteRenderer::Release() {
@@ -123,7 +153,13 @@ void WebGpuSpriteRenderer::Release() {
         if (uniforms_) wgpuBindGroupLayoutRelease(uniforms_);
         if (textures_) wgpuBindGroupLayoutRelease(textures_);
         if (indices_) wgpuBufferRelease(indices_);
+        if (vertexBuffer_) wgpuBufferRelease(vertexBuffer_);
+        if (uniformBuffer_) wgpuBufferRelease(uniformBuffer_);
+        for (auto& [key, cached] : groups_) wgpuBindGroupRelease(cached.group);
     }
+    groups_.clear();
+    vertexBuffer_ = uniformBuffer_ = nullptr;
+    vertexCapacity_ = vertexUsed_ = uniformCapacity_ = uniformUsed_ = 0;
     for (auto& p : pipelines_) p = nullptr;
     for (auto& s : samplers_) s = nullptr;
     vertex_ = fragment_ = nullptr;
@@ -137,6 +173,9 @@ void WebGpuSpriteRenderer::Release() {
 bool WebGpuSpriteRenderer::Layouts() {
     if (layout_) return true;
     WGPUDevice device = Device();
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(device, &limits) == WGPUStatus_Success && limits.minUniformBufferOffsetAlignment > 0)
+        uniformAlign_ = limits.minUniformBufferOffsetAlignment;
     empty_ = MakeEmptyLayout(device);
     uniforms_ = MakeUniformLayout(device, WGPUShaderStage_Vertex, sizeof(Matrix::m));
     textures_ = MakeTextureLayout(device, 1);
@@ -203,25 +242,79 @@ bool WebGpuSpriteRenderer::EnsureIndices(uint32_t quadCount) {
     return true;
 }
 
-// Uniform buffers and bind groups for this draw only. The frame's commands read them when
-// the frame is submitted, so they are released after that, never reused within it.
-WGPUBuffer WebGpuSpriteRenderer::UniformBuffer(const void* data, uint64_t size) {
-    WGPUBufferDescriptor info = WGPU_BUFFER_DESCRIPTOR_INIT;
-    info.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    info.size = size;
-    WGPUBuffer buffer = wgpuDeviceCreateBuffer(Device(), &info);
-    wgpuQueueWriteBuffer(token_->queue, buffer, 0, data, size);
-    backend_.ReleaseAfterFrame(buffer);
-    return buffer;
+// The frame's buffers start empty again, and bind groups unused for a while are let go.
+void WebGpuSpriteRenderer::StartFrame() {
+    frame_ = backend_.FrameNumber();
+    vertexUsed_ = uniformUsed_ = 0;
+    for (auto it = groups_.begin(); it != groups_.end();) {
+        if (frame_ - it->second.used > CacheFrames) {
+            wgpuBindGroupRelease(it->second.group);
+            it = groups_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
-WGPUBindGroup WebGpuSpriteRenderer::Group(WGPUBindGroupLayout layout, const WGPUBindGroupEntry* entries, std::size_t count) {
+// Makes buffer at least needed bytes, doubling. The old one is still read by this frame's
+// draws, so it is released after the frame.
+bool WebGpuSpriteRenderer::Grow(WGPUBuffer& buffer, uint64_t& capacity, uint64_t needed, WGPUBufferUsage usage) {
+    if (needed <= capacity) return true;
+    uint64_t size = capacity ? capacity : 64 * 1024;
+    while (size < needed) size *= 2;
+    WGPUBufferDescriptor info = WGPU_BUFFER_DESCRIPTOR_INIT;
+    info.usage = usage | WGPUBufferUsage_CopyDst;
+    info.size = size;
+    WGPUBuffer grown = wgpuDeviceCreateBuffer(Device(), &info);
+    if (!grown) {
+        SDL_Log("coldx.core: SpriteBatch: could not make a %llu byte WebGPU buffer", static_cast<unsigned long long>(size));
+        return false;
+    }
+    if (buffer) backend_.ReleaseAfterFrame(buffer);
+    buffer = grown;
+    capacity = size;
+    return true;
+}
+
+// A buffer grown in this frame starts empty: what the frame drew before stays in the old one.
+int64_t WebGpuSpriteRenderer::PutVertices(const void* data, uint64_t size) {
+    const WGPUBuffer before = vertexBuffer_;
+    if (!Grow(vertexBuffer_, vertexCapacity_, vertexUsed_ + size, WGPUBufferUsage_Vertex)) return -1;
+    if (vertexBuffer_ != before) vertexUsed_ = 0;
+    const uint64_t offset = vertexUsed_;
+    wgpuQueueWriteBuffer(token_->queue, vertexBuffer_, offset, data, size);
+    vertexUsed_ += size;
+    return static_cast<int64_t>(offset);
+}
+
+// At the device's uniform offset alignment, as dynamic offsets must be.
+int64_t WebGpuSpriteRenderer::PutUniforms(const void* data, uint64_t size) {
+    const auto aligned = [this](uint64_t at) { return (at + uniformAlign_ - 1) / uniformAlign_ * uniformAlign_; };
+    const WGPUBuffer before = uniformBuffer_;
+    if (!Grow(uniformBuffer_, uniformCapacity_, aligned(uniformUsed_) + size, WGPUBufferUsage_Uniform)) return -1;
+    if (uniformBuffer_ != before) {
+        uniformUsed_ = 0;
+        ++uniformSerial_;
+    }
+    const uint64_t offset = aligned(uniformUsed_);
+    wgpuQueueWriteBuffer(token_->queue, uniformBuffer_, offset, data, size);
+    uniformUsed_ = offset + size;
+    return static_cast<int64_t>(offset);
+}
+
+WGPUBindGroup WebGpuSpriteRenderer::Cached(const std::vector<uint64_t>& key, WGPUBindGroupLayout layout,
+                                           const WGPUBindGroupEntry* entries, std::size_t count) {
+    auto found = groups_.find(key);
+    if (found != groups_.end()) {
+        found->second.used = frame_;
+        return found->second.group;
+    }
     WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     group.layout = layout;
     group.entryCount = count;
     group.entries = entries;
     WGPUBindGroup bind = wgpuDeviceCreateBindGroup(Device(), &group);
-    backend_.ReleaseAfterFrame(bind);
+    if (bind) groups_[key] = {bind, frame_};
     return bind;
 }
 
@@ -241,6 +334,7 @@ bool WebGpuSpriteRenderer::Draw(const SpriteQuad* quads, std::uint32_t count, Bl
         failed_ = false;
     }
     if (failed_) return false;
+    if (frame_ != backend_.FrameNumber()) StartFrame();
 
     // An effect that cannot draw is logged once by the effect, and the built-in shader draws.
     WebGpuEffect* custom = effect ? static_cast<WebGpuEffect*>(&EffectAccess::Backend(effect)) : nullptr;
@@ -256,39 +350,43 @@ bool WebGpuSpriteRenderer::Draw(const SpriteQuad* quads, std::uint32_t count, Bl
     }
 
     const uint64_t vertexBytes = static_cast<uint64_t>(count) * 4 * sizeof(SpriteVertex);
-    WGPUBufferDescriptor vertexInfo = WGPU_BUFFER_DESCRIPTOR_INIT;
-    vertexInfo.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    vertexInfo.size = vertexBytes;
-    WGPUBuffer vertices = wgpuDeviceCreateBuffer(Device(), &vertexInfo);
-    std::vector<SpriteVertex> packed(static_cast<size_t>(count) * 4);
-    for (std::uint32_t i = 0; i < count; ++i) std::memcpy(&packed[static_cast<size_t>(i) * 4], quads[i].vertices, sizeof(SpriteVertex) * 4);
-    wgpuQueueWriteBuffer(token_->queue, vertices, 0, packed.data(), vertexBytes);
-    backend_.ReleaseAfterFrame(vertices);
+    packed_.resize(static_cast<size_t>(count) * 4);
+    for (std::uint32_t i = 0; i < count; ++i) std::memcpy(&packed_[static_cast<size_t>(i) * 4], quads[i].vertices, sizeof(SpriteVertex) * 4);
+    const int64_t vertexAt = PutVertices(packed_.data(), vertexBytes);
 
     // The game's transform, then pixels of the current target to clip space.
     const float w = static_cast<float>(backend_.CurrentTargetWidth());
     const float h = static_cast<float>(backend_.CurrentTargetHeight());
     const Matrix toClip = transform * Matrix::CreateOrthographicOffCenter(0.0f, w, h, 0.0f, 0.0f, 1.0f);
-    WGPUBindGroupEntry uniformEntry = WGPU_BIND_GROUP_ENTRY_INIT;
-    uniformEntry.binding = 0;
-    uniformEntry.buffer = UniformBuffer(toClip.m, sizeof(toClip.m));
-    uniformEntry.size = sizeof(toClip.m);
-    WGPUBindGroup uniforms = Group(uniforms_, &uniformEntry, 1);
+    const int64_t matrixAt = PutUniforms(toClip.m, sizeof(toClip.m));
 
     // The effect's parameters as they are now, each moved from its HLSL offset to its WGSL one.
-    WGPUBindGroup parameters = nullptr;
+    int64_t parametersAt = 0;
+    uint64_t parametersSize = 0;
     if (custom && custom->UniformLayout()) {
         const effect_format::Compiled& compiled = custom->Source();
         const std::vector<std::uint8_t>& hlsl = EffectAccess::Uniforms(effect);
-        std::vector<std::uint8_t> wgsl(effect_format::WgslUniformSize(compiled), 0);
+        wgslParameters_.assign(effect_format::WgslUniformSize(compiled), 0);
         for (const effect_format::Parameter& p : compiled.parameters)
-            std::memcpy(wgsl.data() + p.wgslOffset, hlsl.data() + p.offset, effect_format::SizeOf(p.type));
-        WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-        entry.binding = 0;
-        entry.buffer = UniformBuffer(wgsl.data(), wgsl.size());
-        entry.size = wgsl.size();
-        parameters = Group(custom->UniformLayout(), &entry, 1);
+            std::memcpy(wgslParameters_.data() + p.wgslOffset, hlsl.data() + p.offset, effect_format::SizeOf(p.type));
+        parametersSize = wgslParameters_.size();
+        parametersAt = PutUniforms(wgslParameters_.data(), parametersSize);
     }
+    if (vertexAt < 0 || matrixAt < 0 || parametersAt < 0) return false;
+
+    // The uniform bind groups are the whole buffer at an offset each draw gives, so one a
+    // buffer (and block size) serves every draw.
+    WGPUBindGroupEntry uniformEntry = WGPU_BIND_GROUP_ENTRY_INIT;
+    uniformEntry.binding = 0;
+    uniformEntry.buffer = uniformBuffer_;
+    uniformEntry.size = sizeof(toClip.m);
+    WGPUBindGroup uniforms = Cached({1, uniformSerial_}, uniforms_, &uniformEntry, 1);
+    WGPUBindGroup parameters = nullptr;
+    if (parametersSize) {
+        uniformEntry.size = parametersSize;
+        parameters = Cached({3, custom->Serial(), uniformSerial_}, custom->UniformLayout(), &uniformEntry, 1);
+    }
+    if (!uniforms || (parametersSize && !parameters)) return false;
 
     WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     color.view = target;
@@ -299,30 +397,42 @@ bool WebGpuSpriteRenderer::Draw(const SpriteQuad* quads, std::uint32_t count, Bl
     passInfo.colorAttachments = &color;
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &passInfo);
     wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices, 0, vertexBytes);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertexBuffer_, static_cast<uint64_t>(vertexAt), vertexBytes);
     wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, static_cast<uint64_t>(capacity_) * 6 * 4);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, emptyGroup_, 0, nullptr);
-    wgpuRenderPassEncoderSetBindGroup(pass, 1, uniforms, 0, nullptr);
-    if (parameters) wgpuRenderPassEncoderSetBindGroup(pass, 3, parameters, 0, nullptr);
+    const uint32_t matrixOffset = static_cast<uint32_t>(matrixAt);
+    wgpuRenderPassEncoderSetBindGroup(pass, 1, uniforms, 1, &matrixOffset);
+    if (parameters) {
+        const uint32_t parametersOffset = static_cast<uint32_t>(parametersAt);
+        wgpuRenderPassEncoderSetBindGroup(pass, 3, parameters, 1, &parametersOffset);
+    }
 
-    // Every slot gets the draw's sampler, as on SDL_GPU.
+    // Every slot gets the draw's sampler, as on SDL_GPU. Keyed by the textures' serials and
+    // the sampler, and by the effect, whose layout it is (0 for the built-in shader's).
     const std::size_t slots = custom ? EffectAccess::TextureCount(effect) : 1;
     std::vector<WGPUBindGroupEntry> entries(slots * 2, WGPU_BIND_GROUP_ENTRY_INIT);
+    std::vector<uint64_t> key(3 + slots);
+    key[0] = 2;
+    key[1] = custom ? custom->Serial() : 0;
+    key[2] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sampler));
     std::uint32_t first = 0;
     while (first < count) {
         const BackendTexture* texture = quads[first].texture;
         std::uint32_t end = first + 1;
         while (end < count && quads[end].texture == texture) ++end;
         for (std::size_t slot = 0; slot < slots; ++slot) {
-            const BackendTexture* bound = slot == 0 ? texture : EffectAccess::Texture(effect, slot, texture);
+            const auto* bound = static_cast<const WebGpuTexture*>(slot == 0 ? texture : EffectAccess::Texture(effect, slot, texture));
             entries[slot * 2].binding = static_cast<uint32_t>(slot * 2);
-            entries[slot * 2].textureView = static_cast<const WebGpuTexture*>(bound)->View();
+            entries[slot * 2].textureView = bound->View();
             entries[slot * 2 + 1].binding = static_cast<uint32_t>(slot * 2 + 1);
             entries[slot * 2 + 1].sampler = sampler;
+            key[3 + slot] = bound->Serial();
         }
-        WGPUBindGroup bind = Group(custom ? custom->TextureLayout() : textures_, entries.data(), entries.size());
-        wgpuRenderPassEncoderSetBindGroup(pass, 2, bind, 0, nullptr);
-        wgpuRenderPassEncoderDrawIndexed(pass, (end - first) * 6, 1, first * 6, 0, 0);
+        WGPUBindGroup bind = Cached(key, custom ? custom->TextureLayout() : textures_, entries.data(), entries.size());
+        if (bind) {
+            wgpuRenderPassEncoderSetBindGroup(pass, 2, bind, 0, nullptr);
+            wgpuRenderPassEncoderDrawIndexed(pass, (end - first) * 6, 1, first * 6, 0, 0);
+        }
         first = end;
     }
     wgpuRenderPassEncoderEnd(pass);
@@ -350,6 +460,7 @@ WGPUBindGroupLayout MakeUniformLayout(WGPUDevice device, WGPUShaderStage stage, 
     uniform.binding = 0;
     uniform.visibility = stage;
     uniform.buffer.type = WGPUBufferBindingType_Uniform;
+    uniform.buffer.hasDynamicOffset = true;
     uniform.buffer.minBindingSize = minSize;
     WGPUBindGroupLayoutDescriptor u = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     u.entryCount = 1;
@@ -423,6 +534,9 @@ WGPURenderPipeline MakeSpritePipeline(WGPUDevice device, WGPUPipelineLayout layo
 }
 
 // ---- WebGpuEffect
+
+WebGpuEffect::WebGpuEffect(const effect_format::Compiled& compiled, const std::string& name)
+    : compiled_(compiled), name_(name), serial_(NextWebGpuSerial()) {}
 
 void WebGpuEffect::Release() {
     if (Device()) {

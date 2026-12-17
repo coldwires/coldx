@@ -41,8 +41,14 @@ std::unique_ptr<RenderBackend> CreateWebGpuBackend() {
 
 // ---- Textures
 
+// Counts every WebGPU texture and effect made, for their serial numbers.
+std::uint64_t NextWebGpuSerial() {
+    static std::uint64_t next = 0;
+    return ++next;
+}
+
 WebGpuTexture::WebGpuTexture(std::shared_ptr<WebGpuToken> token, WGPUTexture texture, int width, int height)
-    : token_(std::move(token)), texture_(texture), view_(wgpuTextureCreateView(texture, nullptr)), width_(width),
+    : token_(std::move(token)), serial_(NextWebGpuSerial()), texture_(texture), view_(wgpuTextureCreateView(texture, nullptr)), width_(width),
       height_(height) {}
 
 WebGpuTexture::~WebGpuTexture() {
@@ -173,6 +179,7 @@ std::unique_ptr<SpriteRenderer> WebGpuBackend::CreateSpriteRenderer() {
 
 bool WebGpuBackend::ResizeBackBuffer(int width, int height) {
     if (backBuffer_ && width_ == width && height_ == height) return true;
+    ReleasePresentGroups();
     if (backBufferView_) wgpuTextureViewRelease(backBufferView_);
     if (backBuffer_) wgpuTextureRelease(backBuffer_);
     backBuffer_ = nullptr;
@@ -287,10 +294,18 @@ void WebGpuBackend::ReleaseFrameObjects() {
     frameGroups_.clear();
 }
 
+void WebGpuBackend::ReleasePresentGroups() {
+    for (auto& g : presentGroups_) {
+        if (g && Device()) wgpuBindGroupRelease(g);
+        g = nullptr;
+    }
+}
+
 void WebGpuBackend::Close() {
     if (!token_) return;
     ReleaseWindow();
     ReleaseFrameObjects();
+    ReleasePresentGroups();
     for (auto& p : presentPipelines_) {
         if (p) wgpuRenderPipelineRelease(p);
         p = nullptr;
@@ -347,6 +362,7 @@ bool WebGpuBackend::BeginFrame() {
     }
     encoder_ = wgpuDeviceCreateCommandEncoder(Device(), nullptr);
     inFrame_ = true;
+    ++frameNumber_;
     target_ = backBufferView_;
     targetWidth_ = width_;
     targetHeight_ = height_;
@@ -424,17 +440,19 @@ void WebGpuBackend::EndFrame() {
         pass.colorAttachments = &color;
         WGPURenderPassEncoder encoder = wgpuCommandEncoderBeginRenderPass(encoder_, &pass);
         if (WGPURenderPipeline pipeline = PresentPipeline(smooth)) {
-            WGPUBindGroupEntry entries[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-            entries[0].binding = 0;
-            entries[0].textureView = backBufferView_;
-            entries[1].binding = 1;
-            entries[1].sampler = presentSamplers_[smooth ? 1 : 0];
-            WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-            group.layout = presentLayout_;
-            group.entryCount = 2;
-            group.entries = entries;
-            WGPUBindGroup bind = wgpuDeviceCreateBindGroup(Device(), &group);
-            ReleaseAfterFrame(bind);
+            WGPUBindGroup& bind = presentGroups_[smooth ? 1 : 0];
+            if (!bind) {
+                WGPUBindGroupEntry entries[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+                entries[0].binding = 0;
+                entries[0].textureView = backBufferView_;
+                entries[1].binding = 1;
+                entries[1].sampler = presentSamplers_[smooth ? 1 : 0];
+                WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                group.layout = presentLayout_;
+                group.entryCount = 2;
+                group.entries = entries;
+                bind = wgpuDeviceCreateBindGroup(Device(), &group);
+            }
             wgpuRenderPassEncoderSetPipeline(encoder, pipeline);
             wgpuRenderPassEncoderSetBindGroup(encoder, 0, bind, 0, nullptr);
             wgpuRenderPassEncoderSetViewport(encoder, static_cast<float>(presented_.x), static_cast<float>(presented_.y),
